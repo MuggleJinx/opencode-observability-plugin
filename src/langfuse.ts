@@ -35,6 +35,7 @@ export class LangfuseClient {
     this.traceState.abortedSessions.clear();
     this.traceState.tracedEventIds.clear();
     this.traceState.tracedReasoningIds.clear();
+    this.traceState.tracedToolCallIds.clear();
     this.traceState.pendingReasoningPartsByMessageId.clear();
     this.traceState.generationSpansByMessageId.clear();
     this.traceState.generationParentSpans.clear();
@@ -43,7 +44,7 @@ export class LangfuseClient {
   }
 
   endActiveToolObservations(sessionID?: string, error?: SessionErrorInfo) {
-    for (const [callID, observation] of this.traceState
+    for (const [traceID, observation] of this.traceState
       .activeToolObservations) {
       if (sessionID && observation.sessionID !== sessionID) {
         continue;
@@ -60,7 +61,7 @@ export class LangfuseClient {
       }
 
       observation.span.end();
-      this.traceState.activeToolObservations.delete(callID);
+      this.traceState.activeToolObservations.delete(traceID);
     }
   }
 
@@ -700,13 +701,110 @@ export class LangfuseClient {
     this.traceState.generationParentSpans.delete(input.sessionID);
   }
 
+  traceToolPart(part: MessagePart) {
+    if (part.type !== "tool") {
+      return;
+    }
+
+    if (part.state.status === "running") {
+      this.traceToolStart({
+        sessionID: part.sessionID,
+        callID: part.callID,
+        tool: part.tool,
+        args: part.state.input,
+        title: part.state.title,
+        metadata: {
+          part: part.metadata,
+          tool: part.state.metadata,
+          source: "message.part.updated",
+        },
+        started: part.state.time.start,
+      });
+      return;
+    }
+
+    if (part.state.status === "completed") {
+      this.traceToolEnd({
+        sessionID: part.sessionID,
+        callID: part.callID,
+        tool: part.tool,
+        args: part.state.input,
+        output: {
+          title: part.state.title,
+          output: part.state.output,
+          attachments: part.state.attachments,
+        },
+        metadata: {
+          part: part.metadata,
+          tool: part.state.metadata,
+          source: "message.part.updated",
+        },
+        started: part.state.time.start,
+        completed: part.state.time.end,
+      });
+      return;
+    }
+
+    if (part.state.status === "error") {
+      this.traceToolEnd({
+        sessionID: part.sessionID,
+        callID: part.callID,
+        tool: part.tool,
+        args: part.state.input,
+        output: { error: part.state.error },
+        error: part.state.error,
+        metadata: {
+          part: part.metadata,
+          tool: part.state.metadata,
+          source: "message.part.updated",
+        },
+        started: part.state.time.start,
+        completed: part.state.time.end,
+      });
+    }
+  }
+
   traceToolStart(input: {
     sessionID: string;
     callID: string;
     tool: string;
-    args: unknown;
+    args?: unknown;
+    title?: string;
+    metadata?: unknown;
+    started?: number;
   }) {
-    this.traceState.activeToolObservations.get(input.callID)?.span.end();
+    const traceID = `${input.sessionID}:${input.callID}`;
+
+    if (this.traceState.tracedToolCallIds.has(traceID)) {
+      return;
+    }
+
+    const metadata = {
+      callID: input.callID,
+      tool: input.tool,
+      ...(input.title === undefined ? {} : { title: input.title }),
+      ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+    };
+    const existing = this.traceState.activeToolObservations.get(traceID);
+
+    if (existing) {
+      if (input.args !== undefined) {
+        existing.span.setAttribute(
+          "langfuse.observation.input",
+          JSON.stringify(input.args),
+        );
+      }
+      existing.span.setAttribute(
+        "langfuse.observation.metadata",
+        JSON.stringify(metadata),
+      );
+      this.traceState.activeToolObservations.set(traceID, {
+        ...existing,
+        tool: input.tool,
+      });
+      return;
+    }
+
     this.ensureGenerationParent(input.sessionID);
 
     this.withObservationParent(input.sessionID, () => {
@@ -714,15 +812,17 @@ export class LangfuseClient {
         attributes: {
           "langfuse.observation.type": "tool",
           "session.id": input.sessionID,
-          "langfuse.observation.input": JSON.stringify(input.args),
-          "langfuse.observation.metadata": JSON.stringify({
-            callID: input.callID,
-            tool: input.tool,
-          }),
+          ...(input.args === undefined
+            ? {}
+            : { "langfuse.observation.input": JSON.stringify(input.args) }),
+          "langfuse.observation.metadata": JSON.stringify(metadata),
         },
+        ...(input.started === undefined
+          ? {}
+          : { startTime: new Date(input.started) }),
       });
 
-      this.traceState.activeToolObservations.set(input.callID, {
+      this.traceState.activeToolObservations.set(traceID, {
         span,
         sessionID: input.sessionID,
         tool: input.tool,
@@ -733,40 +833,81 @@ export class LangfuseClient {
   traceToolEnd(input: {
     sessionID: string;
     callID: string;
-    tool: string;
-    args: unknown;
-    title: string;
-    output: string;
+    tool?: string;
+    args?: unknown;
+    output?: unknown;
+    metadata?: unknown;
+    error?: unknown;
+    started?: number;
+    completed?: number;
   }) {
-    if (!this.traceState.activeToolObservations.has(input.callID)) {
-      this.traceToolStart({
-        sessionID: input.sessionID,
-        callID: input.callID,
-        tool: input.tool,
-        args: input.args,
-      });
-    }
+    const traceID = `${input.sessionID}:${input.callID}`;
 
-    const span = this.traceState.activeToolObservations.get(input.callID)?.span;
-
-    if (!span) {
+    if (this.traceState.tracedToolCallIds.has(traceID)) {
       return;
     }
 
-    span.setAttribute(
-      "langfuse.observation.output",
-      JSON.stringify({ title: input.title, output: input.output }),
-    );
-    span.setAttribute(
-      "langfuse.observation.metadata",
-      JSON.stringify({
+    if (!this.traceState.activeToolObservations.has(traceID)) {
+      this.traceToolStart({
+        sessionID: input.sessionID,
         callID: input.callID,
-        tool: input.tool,
-      }),
+        tool: input.tool ?? input.callID,
+        args: input.args,
+        metadata: input.metadata,
+        started: input.started,
+      });
+    }
+
+    const observation = this.traceState.activeToolObservations.get(traceID);
+
+    if (!observation) {
+      return;
+    }
+
+    const tool = input.tool ?? observation.tool;
+    const metadata = {
+      callID: input.callID,
+      tool,
+      ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+    };
+    const output =
+      input.output ??
+      (input.error === undefined ? undefined : { error: input.error });
+
+    if (input.args !== undefined) {
+      observation.span.setAttribute(
+        "langfuse.observation.input",
+        JSON.stringify(input.args),
+      );
+    }
+
+    if (output !== undefined) {
+      observation.span.setAttribute(
+        "langfuse.observation.output",
+        JSON.stringify(output),
+      );
+    }
+
+    observation.span.setAttribute(
+      "langfuse.observation.metadata",
+      JSON.stringify(metadata),
     );
 
-    span.end();
-    this.traceState.activeToolObservations.delete(input.callID);
+    if (input.error !== undefined) {
+      const message = this.getToolErrorMessage(input.error);
+
+      observation.span.setStatus({
+        code: SpanStatusCode.ERROR,
+        message,
+      });
+      observation.span.recordException({ message });
+    }
+
+    observation.span.end(
+      input.completed === undefined ? undefined : new Date(input.completed),
+    );
+    this.traceState.activeToolObservations.delete(traceID);
+    this.traceState.tracedToolCallIds.add(traceID);
   }
 
   private ensureGenerationParent(sessionID: string) {
@@ -854,6 +995,24 @@ export class LangfuseClient {
 
     return error.name;
   }
+
+  private getToolErrorMessage(error: unknown) {
+    if (typeof error === "string") {
+      return error;
+    }
+
+    if (error && typeof error === "object") {
+      if ("message" in error && typeof error.message === "string") {
+        return error.message;
+      }
+
+      if ("name" in error && typeof error.name === "string") {
+        return error.name;
+      }
+    }
+
+    return "Tool execution failed";
+  }
 }
 
 export type LangfuseTraceState = {
@@ -864,6 +1023,7 @@ export type LangfuseTraceState = {
   tracedGenerationIds: Set<string>;
   tracedEventIds: Set<string>;
   tracedReasoningIds: Set<string>;
+  tracedToolCallIds: Set<string>;
   pendingReasoningPartsByMessageId: Map<
     string,
     Map<string, CompletedReasoningPart>
@@ -1020,6 +1180,7 @@ export const createLangfuseClient = (input: {
       tracedGenerationIds: new Set<string>(),
       tracedEventIds: new Set<string>(),
       tracedReasoningIds: new Set<string>(),
+      tracedToolCallIds: new Set<string>(),
       pendingReasoningPartsByMessageId: new Map<
         string,
         Map<string, CompletedReasoningPart>
