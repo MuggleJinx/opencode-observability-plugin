@@ -72,6 +72,56 @@ type SessionNextEvent =
         text: string;
         include?: string;
       };
+    }
+  | {
+      id: string;
+      type: "session.next.tool.called";
+      properties: {
+        sessionID: string;
+        timestamp: number;
+        callID: string;
+        tool: string;
+        input: { [key: string]: unknown };
+        provider: {
+          executed: boolean;
+          metadata?: { [key: string]: unknown };
+        };
+      };
+    }
+  | {
+      id: string;
+      type: "session.next.tool.success";
+      properties: {
+        sessionID: string;
+        timestamp: number;
+        callID: string;
+        structured: { [key: string]: unknown };
+        content: Array<
+          | { type: "text"; text: string }
+          | { type: "file"; uri: string; mime: string; name?: string }
+        >;
+        provider: {
+          executed: boolean;
+          metadata?: { [key: string]: unknown };
+        };
+      };
+    }
+  | {
+      id: string;
+      type: "session.next.tool.failed";
+      properties: {
+        sessionID: string;
+        timestamp: number;
+        callID: string;
+        error: {
+          type: "unknown";
+          message: string;
+        };
+        provider: {
+          executed: boolean;
+          metadata?: { [key: string]: unknown };
+        };
+      };
     };
 
 type OpencodeEvent =
@@ -167,6 +217,7 @@ const eventHook = (event: OpencodeEvent, shutdown?: () => Promise<void>) =>
     if (event.type === "message.part.updated") {
       langfuse.rememberAssistantPart(event.properties.part);
       langfuse.traceReasoningPart(event.properties.part);
+      langfuse.traceToolPart(event.properties.part);
     }
 
     if (event.type === "session.next.step.started") {
@@ -222,6 +273,50 @@ const eventHook = (event: OpencodeEvent, shutdown?: () => Promise<void>) =>
         metadata: {
           include: event.properties.include,
         },
+      });
+    }
+
+    if (event.type === "session.next.tool.called") {
+      langfuse.traceToolStart({
+        sessionID: event.properties.sessionID,
+        callID: event.properties.callID,
+        tool: event.properties.tool,
+        args: event.properties.input,
+        started: event.properties.timestamp,
+        metadata: {
+          provider: event.properties.provider,
+          source: event.type,
+        },
+      });
+    }
+
+    if (event.type === "session.next.tool.success") {
+      langfuse.traceToolEnd({
+        sessionID: event.properties.sessionID,
+        callID: event.properties.callID,
+        output: {
+          content: event.properties.content,
+          structured: event.properties.structured,
+        },
+        metadata: {
+          provider: event.properties.provider,
+          source: event.type,
+        },
+        completed: event.properties.timestamp,
+      });
+    }
+
+    if (event.type === "session.next.tool.failed") {
+      langfuse.traceToolEnd({
+        sessionID: event.properties.sessionID,
+        callID: event.properties.callID,
+        output: { error: event.properties.error },
+        error: event.properties.error,
+        metadata: {
+          provider: event.properties.provider,
+          source: event.type,
+        },
+        completed: event.properties.timestamp,
       });
     }
 
@@ -421,8 +516,8 @@ const main = Effect.gen(function* () {
               callID: input.callID,
               tool: input.tool,
               args: input.args,
-              title: output.title,
-              output: output.output,
+              output: { title: output.title, output: output.output },
+              metadata: output.metadata,
             }),
           catch: (error) => error,
         }),
